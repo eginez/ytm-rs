@@ -235,6 +235,7 @@ impl ListFind {
 /// Library tab by its name. Albums keep their track order and aren't sorted.
 fn list_id(page: &Page) -> Option<String> {
     let tab = match page {
+        Page::Home => "home",
         Page::Playlist(id) => return Some(id.clone()),
         Page::Library(LibTab::Songs) => super::LIKED_MUSIC,
         Page::Library(LibTab::Saved) => "library-songs",

@@ -1333,15 +1333,16 @@ impl App {
         // History, Uploads and a search's Library or Uploads tab went above: asked for again
         // with a new load, so the page waits for this account's and its failure shows.
         let scoped = matches!(&self.page, Page::Search(q) if self.scope_for(q) != Scope::Everywhere);
-        if self.page_list().is_some() || scoped || matches!(self.page, Page::Artist(_) | Page::Library(LibTab::History | LibTab::Uploads)) {
+        if self.page_list().is_some() || scoped || matches!(self.page, Page::Home | Page::Artist(_) | Page::Library(LibTab::History | LibTab::Uploads)) {
             self.refresh();
         }
         self.home = None;
-        self.home_loading = true;
+        self.home_loading = false;
         self.home_mood = false;
+        self.home_playlist = super::LIKED_MUSIC.to_owned();
+        self.home_is_album = false;
         // The last account's: the next launch waits for this one's.
         super::HomeCache::store(self.backend.data_dir(), None);
-        self.request_home(None);
         if v {
             self.request_library();
             self.request_liked(false);

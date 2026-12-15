@@ -335,12 +335,14 @@ pub fn overlay_light(painter: &egui::Painter, area: Rect, o: &crate::preset::Ove
 // ------------------------------------------------------------------ sidebar
 
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 pub(super) fn macos_sidebar_button(app: &mut App, ui: &Ui, r: Rect) {
     // Keep keyboard focus when the button moves between the sidebar and the toolbar.
     let resp = ui.interact(r, egui::Id::unique("macos-sidebar-toggle"), Sense::click());
     sidebar_button(app, ui, r, resp);
 }
 
+#[allow(dead_code)]
 fn sidebar_button(app: &mut App, ui: &Ui, r: Rect, resp: egui::Response) {
     let rail = is_rail(app);
     let label = if rail { crate::tr!("nav-expand-sidebar") } else { crate::tr!("settings-collapse-sidebar") };
@@ -379,6 +381,7 @@ fn sidebar_button(app: &mut App, ui: &Ui, r: Rect, resp: egui::Response) {
 
 /// How the theme draws nav items.
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 struct NavLook {
     style: crate::preset::NavStyle,
     radius: f32,
@@ -390,6 +393,7 @@ struct NavLook {
     bar_px: f32,
 }
 
+#[allow(dead_code)]
 impl NavLook {
     fn of(app: &App) -> Self {
         let i = &app.look().app.nav_item;
@@ -399,6 +403,7 @@ impl NavLook {
 
 /// A nav item's background in the theme's nav style; returns its icon colour.
 /// `h` and `s` are the hover and selected animations (0..1).
+#[allow(dead_code)]
 fn nav_bg(ui: &Ui, look: NavLook, rect: Rect, h: f32, s: f32) -> Color32 {
     use crate::preset::NavStyle;
     let (nav_r, accent) = (look.radius, look.accent);
@@ -446,10 +451,12 @@ fn nav_bg(ui: &Ui, look: NavLook, rect: Rect, h: f32, s: f32) -> Color32 {
 }
 
 /// A pinned playlist's pin leans over, like one stuck in a board.
+#[allow(dead_code)]
 const PIN_TILT: f32 = 45.0;
 
 /// Where a sidebar playlist's cover play button answers: a square in the cover's middle,
 /// clear of its rim, so a click on the rest of the cover still opens the playlist (#633).
+#[allow(dead_code)]
 fn cover_play_rect(cover: Rect) -> Rect {
     let side = (cover.width().min(cover.height()) - 10.0).clamp(0.0, 26.0);
     Rect::from_center_size(cover.center(), Vec2::splat(side))
@@ -533,6 +540,7 @@ fn save_sidebar_w(app: &App) {
 }
 
 /// Back to the theme's width, now and next launch.
+#[allow(dead_code)]
 fn forget_sidebar_w(app: &App) {
     DRAGGED_W.store(0, Ordering::Relaxed);
     WIDTH_READ.store(true, Ordering::Relaxed);
@@ -540,6 +548,7 @@ fn forget_sidebar_w(app: &App) {
 }
 
 /// The rail's width in this theme.
+#[allow(dead_code)]
 pub fn rail_w(app: &App) -> f32 {
     app.look().app.nav_item.rail_px.max(60.0).max(super::titlebar::rail_min())
 }
@@ -551,6 +560,7 @@ pub fn is_rail(app: &App) -> bool {
 }
 
 /// How collapsed the sidebar is, 0 (full) to 1 (icon rail), eased over the toggle.
+#[allow(dead_code)]
 pub fn sidebar_collapse(app: &App, ctx: &egui::Context) -> f32 {
     let t = ctx.animate_bool_with_time(egui::Id::unique("sidebar-collapse"), is_rail(app), 0.28 * theme::speed());
     // Ease in-out: starts and lands gently in both directions.
@@ -582,6 +592,7 @@ fn logo_name(ui: &mut Ui, logo: &crate::preset::TopBarLook, accent: Color32) -> 
 
 /// One layout for both states, so collapsing animates: the panel narrows while icons
 /// and covers keep their column (24 pt from the left) and the labels fade and clip.
+#[allow(dead_code)]
 pub fn sidebar(app: &mut App, ui: &mut Ui) {
     const ICON_X: f32 = 24.0;
     let t = sidebar_collapse(app, ui.ctx());
@@ -962,6 +973,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
 }
 
 /// The sidebar's edge, held.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Default)]
 struct Grab {
     /// How far right of the edge it was grabbed.
@@ -982,6 +994,7 @@ fn sidebar_grab_id() -> egui::Id {
 }
 
 /// Its edge is held, so it stays draggable till let go, under Now Playing too.
+#[allow(dead_code)]
 pub fn sidebar_resizing(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<Grab>(sidebar_grab_id()).is_some())
 }
@@ -998,6 +1011,7 @@ pub fn sidebar_resize_settle(app: &App, ctx: &egui::Context) {
 /// The open sidebar's right edge drags to any width in [`SIDEBAR_RANGE`]; a double click
 /// puts back the theme's. `drawn` is the sidebar as painted, inside the panel's outer
 /// margin (a floating sidebar's gap), and the sidebar is on the left in every language.
+#[allow(dead_code)]
 pub fn sidebar_resize_handle(app: &mut App, ctx: &egui::Context, drawn: Rect) {
     let x = drawn.right();
     // Inside the sidebar, so it takes nothing from the page, and clear of the title bar's
@@ -1220,8 +1234,6 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
         if show_logo && !cfg!(target_os = "macos") {
             brand(app, ui);
         }
-        #[cfg(target_os = "macos")]
-        ui.add_space((36.0 + ui.spacing().item_spacing.x) * sidebar_collapse(app, ui.ctx()));
         let back = icon_button(ui, icon::CHEVRON_LEFT, 20.0, crate::tr!("nav-back"), false);
         if back.clicked() {
             app.nav_back(ui.ctx());
@@ -1231,6 +1243,22 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
         }
         if refresh_button(ui).clicked() {
             app.refresh();
+        }
+        let home_active = app.page == Page::Home;
+        if icon_button(ui, icon::HOUSE, 18.0, crate::tr!("settings-home"), home_active).clicked() {
+            if home_active {
+                app.refresh();
+            } else {
+                app.actions.push(Action::Go(Page::Home));
+            }
+        }
+        let lib_active = matches!(app.page, Page::Library(_));
+        if icon_button(ui, icon::LIBRARY, 18.0, crate::tr!("nav-library"), lib_active).clicked() {
+            if lib_active {
+                app.refresh();
+            } else {
+                app.actions.push(Action::Go(Page::Library(LibTab::Playlists)));
+            }
         }
         if show_logo && cfg!(target_os = "macos") {
             brand(app, ui);

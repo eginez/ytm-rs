@@ -1912,6 +1912,7 @@ pub fn settings_section(app: &mut App, ui: &mut Ui) {
 
 /// Whether the sidebar shows the transfer card: while it runs, waits or failed, and for
 /// a few seconds after it finishes (the summary stays on the transfer page).
+#[allow(dead_code)]
 pub fn sidebar_visible(app: &App, now: f64) -> bool {
     match app.transfer.job.lock().unwrap().as_ref().map(|j| &j.phase) {
         // No transfer: a synced playlist that needs a look.
@@ -1925,6 +1926,7 @@ pub fn sidebar_visible(app: &App, now: f64) -> bool {
 const DONE_LINGER: f64 = 6.0;
 
 /// The card above Settings in the sidebar while a transfer runs, waits or just finished.
+#[allow(dead_code)]
 pub fn sidebar_card(app: &mut App, ui: &mut Ui, collapsed: bool, fade: f32, icon_x: f32) {
     let synced = app.transfer.needs_you(&app.backend.api());
     let (frac, status, needs_review) = {
@@ -1982,6 +1984,7 @@ pub fn sidebar_card(app: &mut App, ui: &mut Ui, collapsed: bool, fade: f32, icon
 
 /// The sidebar card for a synced playlist that needs the user: songs to review, or a
 /// problem only they can put right.
+#[allow(dead_code)]
 fn synced_card(app: &mut App, ui: &mut Ui, row: &Row, collapsed: bool, fade: f32, icon_x: f32) {
     let status = if row.to_review > 0 { crate::tr!("sync-to-review", count = row.to_review) } else { crate::tr!("sync-needs-you").to_owned() };
     ui.add_space(6.0);

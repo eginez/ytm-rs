@@ -33,6 +33,10 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     ui.set_opacity(0.15 + 0.85 * t);
     let page = app.page.clone();
     let insets = app.page_insets;
+    if page == Page::Home && app.logged_in {
+        home_split(app, ui, now, insets);
+        return;
+    }
     if page == Page::Home && app.look().app.scrollbar_home_hidden {
         let bar = &mut ui.spacing_mut().scroll;
         (bar.dormant_handle_opacity, bar.active_handle_opacity, bar.interact_handle_opacity) = (0.0, 0.0, 0.0);
@@ -71,22 +75,6 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     });
     app.page_scrolled = out.state.clamped_offset().y;
     selection_bar(app, ui.ctx(), &page, out.inner_rect);
-    // Infinite scroll on home: fetch the next shelves when nearing the bottom.
-    if page == Page::Home {
-        let remaining = out.content_size.y - (out.state.clamped_offset().y + out.inner_rect.height());
-        if let Some(h) = &mut app.home {
-            // A failed fetch reports nothing (it's a quiet request): allow a retry later.
-            if h.loading_more.is_some_and(|t| now - t > 20.0) {
-                h.loading_more = None;
-            }
-            if remaining < 700.0 && h.loading_more.is_none()
-                && let Some(token) = h.continuation.clone()
-            {
-                h.loading_more = Some(now);
-                app.backend.request(crate::backend::Req::HomeMore(token, app.home_videos));
-            }
-        }
-    }
 }
 
 /// What every song row needs from the app, gathered once per frame.
@@ -479,6 +467,7 @@ fn sort_options(page: &Page) -> Vec<(Sort, &'static str)> {
     // look can't be used: past the first 100 songs its pages come back unsorted. (Your own
     // playlists use its menu instead, which saves the order: see `saved_sort_pill`.)
     let (own, newest_first) = match page {
+        Page::Home => (crate::tr!("ui-recently-played"), true),
         Page::Playlist(id) if id == super::LIKED_MUSIC => (crate::tr!("ui-recently-liked"), true),
         Page::Playlist(_) => (crate::tr!("ui-custom-order"), false),
         Page::Library(LibTab::Songs) => (crate::tr!("ui-recently-liked"), true),
@@ -558,6 +547,7 @@ fn select_pill(ui: &mut Ui, sel: &mut Selection, page: &Page) {
 /// The songs a page lists, and whether they're your own playlist's.
 fn selectable<'a>(app: &'a App, page: &Page) -> Option<(&'a [Track], bool)> {
     match page {
+        Page::Home => app.opened(&app.home_playlist).map(|o| (o.c.tracks.as_slice(), app.logged_in && o.c.owned && !o.c.is_album)),
         Page::Album(id) | Page::Playlist(id) => {
             app.opened(id).map(|o| &o.c).map(|c| (c.tracks.as_slice(), app.logged_in && c.owned && !c.is_album))
         }
@@ -653,83 +643,282 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
 
 // ------------------------------------------------------------------ home
 
-fn home(app: &mut App, ui: &mut Ui, now: f64) {
-    if let Some(h) = &app.home
-        && !h.chips.is_empty()
-    {
-        ui.add_space(6.0);
-        let g = arrive::group(ui, "home-chips");
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-            for (i, c) in h.chips.iter().enumerate() {
-                if arrive::item(ui, g, i, 6.0, |ui| chip(ui, browse_label(&c.title), c.selected)).clicked() {
-                    let params = if c.selected { None } else { c.params.clone() };
-                    app.actions.push(Action::HomeChip(params));
-                }
+fn home(app: &mut App, ui: &mut Ui, _now: f64) {
+    page_title(ui, crate::tr!("nav-playlists"));
+    ui.add_space(12.0);
+    ui.add_space(10.0);
+    widgets::note(ui, crate::tr!("nav-library-sign-in"), egui::TextStyle::Body.resolve(ui.style()), theme::text_dim());
+    ui.add_space(12.0);
+    if pill(ui, crate::tr!("settings-sign-in-with-google"), Some(icon::CIRCLE_USER), true).clicked() {
+        app.start_sign_in(ui.ctx());
+    }
+}
+
+/// Split master-detail Home view: a collapsible, hideable Playlists + Albums column on the
+/// left and the selected playlist or album's tracks on the right.
+fn home_split(app: &mut App, ui: &mut Ui, now: f64, insets: [f32; 2]) {
+    let area = ui.available_rect_before_wrap();
+    ui.add_space(insets[0]);
+    super::transfer::pick_banner(app, ui);
+
+    let full_h = ui.available_height().max(0.0);
+    let left_w = (area.width() * 0.24).clamp(175.0, 240.0);
+    let accent = app.accent_color();
+    let selected_id = app.home_playlist.clone();
+    let selected_is_album = app.home_is_album;
+
+    // Build the playlist entries: Liked songs first, then every playlist from Library.
+    let mut playlists: Vec<(String, String)> = vec![(super::LIKED_MUSIC.to_owned(), LibTab::Songs.label().to_owned())];
+    let mut albums: Vec<(String, String, String, Vec<crate::model::Thumb>)> = Vec::new();
+    if let Some(lib) = &app.library {
+        for c in &lib.playlists {
+            if let Target::Playlist(id) = &c.target
+                && id != super::LIKED_MUSIC
+                && !playlists.iter().any(|(existing, _)| existing == id)
+            {
+                playlists.push((id.clone(), c.title.clone()));
             }
-        });
-    }
-    // A refresh keeps showing the current feed; the skeleton is only for an empty one.
-    if app.home.as_ref().is_none_or(|h| app.home_loading && h.shelves.is_empty()) {
-        placeholder(app, ui, now, 3, CARD);
-        return;
-    }
-    let widescreen = app.home_videos && app.home_video_widescreen;
-    let rows = Rows::new(app, now);
-    let Some(h) = &app.home else { return };
-    if h.shelves.is_empty() {
-        ui.add_space(40.0);
-        ui.label(RichText::new(crate::tr!("nav-empty")).color(theme::text_dim()));
-    }
-    let mut more_picks = None;
-    let picks = crate::model::quick_picks(&h.shelves, app.locale.hl);
-    // Each chip's feed scrolls on its own.
-    let chip = h.chips.iter().find(|c| c.selected).map(|c| c.title.as_str());
-    let mut hide_title = None;
-    for (i, s) in h.shelves.iter().enumerate() {
-        if app.hidden_home.contains(&s.title) {
-            continue;
         }
-        let mut hide = false;
-        let id = format!("{:?}", ("home", i, &s.title, chip));
-        let title = home_label(&s.title);
-        match &s.kind {
-            ShelfKind::Cards(cards) => {
-                let cards: Vec<&Card> = cards.iter().filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t))).collect();
-                if cards.is_empty() {
-                    continue;
-                }
-                let (strap, thumb) = if s.own { (None, None) } else { (s.strapline.as_deref(), s.strap_thumb.as_deref()) };
-                if s.speed_dial {
-                    speed_dial_shelf(ui, &app.liked, &mut app.actions, &id, title, strap, thumb, &cards, widescreen, Some(&mut hide));
+        for c in &lib.albums {
+            if let Target::Album(id) = &c.target
+                && !albums.iter().any(|(existing, ..)| existing == id)
+            {
+                let artist = if c.links.is_empty() {
+                    c.subtitle.strip_prefix("Album • ").unwrap_or(&c.subtitle).to_owned()
                 } else {
-                    cards_shelf(ui, &app.liked, &mut app.actions, &id, title, strap, thumb, &cards, widescreen, Some(&mut hide));
-                }
-            }
-            ShelfKind::Songs { tracks, rows: n, episodes } => {
-                let more = picks == Some(i) && !h.picks_loading && !h.picks_expanded;
-                if song_grid(ui, &rows, &app.liked, &mut app.actions, &id, title, s.strapline.as_deref(), tracks, *n, !*episodes, more, Some(&mut hide)) && more {
-                    more_picks = tracks.last().map(|t| t.id.clone());
-                }
+                    c.links.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(", ")
+                };
+                albums.push((id.clone(), c.title.clone(), artist, c.thumbs.clone()));
             }
         }
-        if hide {
-            hide_title = Some(s.title.clone());
+    }
+    let selected_title = app
+        .opened(&selected_id)
+        .map(|o| o.c.title.clone())
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            if selected_is_album {
+                albums.iter().find(|(id, ..)| *id == selected_id).map(|(_, t, ..)| t.clone())
+            } else {
+                playlists.iter().find(|(id, _)| *id == selected_id).map(|(_, t)| t.clone())
+            }
+        })
+        .unwrap_or_else(|| LibTab::Songs.label().to_owned());
+
+    let mut picked: Option<(String, bool)> = None;
+    let mut right_scrolled = 0.0f32;
+    let mut right_rect = area;
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+
+        if app.home_panel_open {
+            // Left pane: collapsible Playlists & Albums sections.
+            ui.allocate_ui_with_layout(vec2(left_w, full_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                ui.set_min_width(left_w);
+                ui.set_max_width(left_w);
+                egui::ScrollArea::vertical().id_salt("home-playlists").auto_shrink(false).show(ui, |ui| {
+                    ui.set_width((left_w - 10.0).max(0.0));
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add_space(4.0);
+
+                    let section_header = |ui: &mut Ui, label: &str, open: &mut bool| {
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+                        let color = theme::lerp_color(theme::text_dim(), theme::text(), h);
+                        let chev = if *open { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT };
+                        ui.painter().text(pos2(rect.left() + 6.0, rect.center().y), Align2::LEFT_CENTER, chev, theme::icon_font(12.0), color);
+                        ui.painter().text(pos2(rect.left() + 22.0, rect.center().y), Align2::LEFT_CENTER, label.to_uppercase(), theme::semibold(11.5), color);
+                        if resp.clicked() {
+                            *open = !*open;
+                        }
+                    };
+
+                    section_header(ui, crate::tr!("nav-playlists"), &mut app.home_playlists_open);
+                    if app.home_playlists_open {
+                        for (id, title) in &playlists {
+                            let active = *id == selected_id && !selected_is_album;
+                            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 29.0), Sense::click());
+                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+                            if active {
+                                ui.painter().rect_filled(rect, theme::corner(8.0), theme::with_alpha(accent, 0.18));
+                            } else if h > 0.01 {
+                                ui.painter().rect_filled(rect, theme::corner(8.0), theme::glass(0.06 * h));
+                            }
+                            let color = if active { theme::text() } else { theme::lerp_color(theme::text_dim(), theme::text(), h) };
+                            let font = if active { theme::semibold(13.5) } else { theme::regular(13.5) };
+                            if active {
+                                ui.painter().rect_filled(
+                                    Rect::from_min_size(pos2(rect.left() + 2.0, rect.top() + 7.0), vec2(3.0, rect.height() - 14.0)),
+                                    2.0,
+                                    accent,
+                                );
+                            }
+                            let galley = ui.painter().layout_no_wrap(title.clone(), font, color);
+                            ui.painter().with_clip_rect(rect.shrink2(vec2(8.0, 0.0))).galley(pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0), galley, color);
+                            if resp.double_clicked() {
+                                picked = Some((id.clone(), false));
+                                app.actions.push(Action::PlayCollection(Target::Playlist(id.clone()), false));
+                            } else if resp.clicked() {
+                                picked = Some((id.clone(), false));
+                            }
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    section_header(ui, crate::tr!("nav-albums"), &mut app.home_albums_open);
+                    if app.home_albums_open {
+                        if albums.is_empty() && app.library.is_some() {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(12.0);
+                                ui.label(RichText::new(crate::tr!("nav-empty")).font(theme::regular(12.5)).color(theme::text_dim()));
+                            });
+                        } else {
+                            for (id, title, artist, thumbs) in &albums {
+                                let active = *id == selected_id && selected_is_album;
+                                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+                                if active {
+                                    ui.painter().rect_filled(rect, theme::corner(8.0), theme::with_alpha(accent, 0.18));
+                                } else if h > 0.01 {
+                                    ui.painter().rect_filled(rect, theme::corner(8.0), theme::glass(0.06 * h));
+                                }
+                                if active {
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(pos2(rect.left() + 2.0, rect.top() + 8.0), vec2(3.0, rect.height() - 16.0)),
+                                        2.0,
+                                        accent,
+                                    );
+                                }
+                                let art = Rect::from_min_size(pos2(rect.left() + 9.0, rect.center().y - 18.0), Vec2::splat(36.0));
+                                paint_cover(ui, art, thumbs, theme::corner(6.0), 1.0);
+                                let text_x = art.right() + 9.0;
+                                let clip_rect = Rect::from_min_max(pos2(text_x, rect.top()), pos2(rect.right() - 6.0, rect.bottom()));
+                                let title_color = if active { theme::text() } else { theme::lerp_color(theme::text_dim(), theme::text(), h.max(0.35)) };
+                                let title_font = if active { theme::semibold(13.0) } else { theme::regular(13.0) };
+                                let tg = ui.painter().layout_no_wrap(title.clone(), title_font, title_color);
+                                let p = ui.painter().with_clip_rect(clip_rect);
+                                if artist.is_empty() {
+                                    p.galley(pos2(text_x, rect.center().y - tg.size().y / 2.0), tg, title_color);
+                                } else {
+                                    let tg_h = tg.size().y;
+                                    let ag = ui.painter().layout_no_wrap(artist.clone(), theme::regular(11.5), theme::text_dim());
+                                    let total_h = tg_h + 1.0 + ag.size().y;
+                                    let y0 = rect.center().y - total_h / 2.0;
+                                    p.galley(pos2(text_x, y0), tg, title_color);
+                                    p.galley(pos2(text_x, y0 + tg_h + 1.0), ag, theme::text_dim());
+                                }
+                                if resp.double_clicked() {
+                                    picked = Some((id.clone(), true));
+                                    app.actions.push(Action::PlayCollection(Target::Album(id.clone()), false));
+                                } else if resp.clicked() {
+                                    picked = Some((id.clone(), true));
+                                }
+                            }
+                        }
+                    }
+
+                    if app.library.is_none() {
+                        ui.add_space(10.0);
+                        widgets::loader(ui);
+                    }
+                    ui.add_space(40.0 + insets[1]);
+                });
+            });
+
+            // Subtle vertical divider between playlists/albums and tracks.
+            ui.add_space(8.0);
+            let (div, _) = ui.allocate_exact_size(vec2(1.0, (full_h - insets[1]).max(0.0)), Sense::hover());
+            ui.painter().rect_filled(div, 0.0, theme::glass(0.08));
+            ui.add_space(16.0);
         }
+
+        // Right pane: tracks of the selected playlist or album.
+        let right_w = (ui.available_width() - 20.0).max(0.0);
+        let right_out = ui.allocate_ui_with_layout(vec2(right_w, full_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+            ui.set_max_width(right_w);
+            let rows = Rows::new(app, now);
+            let count = app.opened(&selected_id).map(|o| o.c.tracks.len());
+            ui.horizontal(|ui| {
+                let (glyph, tip) = if app.home_panel_open {
+                    (icon::CHEVRON_LEFT, crate::tr!("settings-collapse-sidebar"))
+                } else {
+                    (icon::CHEVRON_RIGHT, crate::tr!("nav-expand-sidebar"))
+                };
+                if widgets::icon_button(ui, glyph, 18.0, tip, false).clicked() {
+                    app.home_panel_open = !app.home_panel_open;
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new(&selected_title).font(theme::bold(22.0)).color(theme::text()));
+                if let Some(n) = count {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("({n})")).font(theme::regular(14.0)).color(theme::text_dim()));
+                }
+            });
+            ui.add_space(8.0);
+
+            if app.opened(&selected_id).is_none() {
+                placeholder(app, ui, now, 1, 48.0);
+                return;
+            }
+            let more = app.receiving(&selected_id);
+            let Some(o) = app.lists.get(&selected_id) else { return };
+            app.find.hold(&app.page, !o.complete);
+            let own = app.logged_in && o.c.owned && !o.c.is_album;
+            let album_ctx = selected_is_album.then_some(&o.c);
+            let tracks = &o.c.tracks;
+            if !tracks.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true).clicked() {
+                        app.actions.push(play_all(&app.find, &app.page, tracks));
+                    }
+                    if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
+                        app.actions.push(Action::Shuffle(tracks.clone()));
+                    }
+                    select_pill(ui, &mut app.selection, &app.page);
+                    find_box_right(ui, &mut app.find, &mut app.selection, &app.page, tracks);
+                });
+                ui.add_space(8.0);
+            }
+
+            let out = egui::ScrollArea::vertical().id_salt(("home-tracks", &selected_id)).auto_shrink(false).show(ui, |ui| {
+                ui.set_max_width(right_w);
+                ui.add_space(4.0);
+                if tracks.is_empty() && o.complete {
+                    ui.add_space(20.0);
+                    ui.label(RichText::new(crate::tr!("nav-empty")).color(theme::text_dim()));
+                } else {
+                    list(
+                        ui,
+                        &rows,
+                        &app.liked,
+                        tracks,
+                        !selected_is_album,
+                        |i, _| Some(i + 1),
+                        ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: own, page: &app.page, own, album: album_ctx },
+                        &mut app.actions,
+                    );
+                    if more {
+                        widgets::skeleton_rows(ui, now, 3);
+                    }
+                }
+                ui.add_space(40.0 + insets[1]);
+            });
+            right_scrolled = out.state.clamped_offset().y;
+        });
+        right_rect = right_out.response.rect;
+    });
+
+    if let Some((id, is_album)) = picked {
+        app.select_home_playlist(id, is_album);
     }
-    if let Some(t) = hide_title {
-        app.hidden_home.push(t);
-    }
-    let loading_more = h.loading_more.is_some();
-    if let Some(seed) = more_picks
-        && let Some(h) = &mut app.home
-    {
-        h.picks_loading = true;
-        app.backend.request(crate::backend::Req::MoreQuickPicks(seed));
-    }
-    if loading_more {
-        widgets::skeleton(ui, now, 1, CARD);
-    }
+    app.page_scrolled = right_scrolled;
+    selection_bar(app, ui.ctx(), &app.page.clone(), right_rect);
 }
 
 /// A Home section's title as Home shows it.
@@ -774,7 +963,7 @@ fn cards_shelf(ui: &mut Ui, liked: &HashSet<String>, acts: &mut Vec<Action>, id:
 /// its edge the cards go in one row instead. With widescreen video cards on, a column
 /// holds two videos or two square cards, so both rows share one scroll position and every
 /// page stop is a whole column.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn speed_dial_shelf(ui: &mut Ui, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, thumb: Option<&str>, cards: &[&Card], widescreen: bool, hide: Option<&mut bool>) {
     let g = arrive::group(ui, id);
     let ((l, r), history) = arrive::item(ui, g, 0, 10.0, |ui| {
@@ -828,12 +1017,14 @@ fn speed_dial_shelf(ui: &mut Ui, liked: &HashSet<String>, acts: &mut Vec<Action>
 /// The speed dial's rows: two, its columns of two cards (the last alone when the cards are
 /// odd) paged whole, while those columns reach the page's edge. Where `visible` columns
 /// would leave it short, one row, which does reach it or shows every card.
+#[allow(dead_code)]
 fn speed_dial_rows(cards: usize, visible: usize) -> usize {
     if cards.div_ceil(2) >= visible { 2 } else { 1 }
 }
 
 /// Whether the speed dial needs the widescreen layout: only with widescreen cards on and
 /// a video among its cards. Otherwise it keeps its square columns.
+#[allow(dead_code)]
 fn speed_dial_wide(cards: &[&Card], widescreen: bool) -> bool {
     cards.iter().any(|c| card_width(c, widescreen) > CARD)
 }
@@ -842,6 +1033,7 @@ fn speed_dial_wide(cards: &[&Card], widescreen: bool) -> bool {
 /// a wide column, two square cards in a square one, each column where its first card
 /// falls. A card left without a partner of its shape goes in a column of its own at the
 /// end, so no column mid-shelf has an empty half.
+#[allow(dead_code)]
 fn speed_dial_columns(cards: &[&Card], widescreen: bool) -> Vec<(f32, Vec<usize>)> {
     let mut columns: Vec<(f32, Vec<usize>)> = Vec::new();
     // The column waiting for a second card, square and wide.
@@ -863,6 +1055,7 @@ fn speed_dial_columns(cards: &[&Card], widescreen: bool) -> Vec<(f32, Vec<usize>
 
 /// Whether the widescreen speed dial's columns (`widths`) reach the page's edge (`full`
 /// wide); on a wide page where two rows would end short, one row goes instead.
+#[allow(dead_code)]
 fn speed_dial_two_rows(widths: &[f32], full: f32, gap: f32) -> bool {
     let visible = widgets::shelf_visible(full, CARD, gap);
     let edge = visible as f32 * (CARD + gap) - gap;

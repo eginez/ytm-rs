@@ -2016,17 +2016,25 @@ fn find_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     }
 }
 
-/// Recently played, newest first, each song once.
+/// Recently played across the account, newest first, each track once.
 pub async fn history(api: &Api) -> anyhow::Result<Vec<Track>> {
-    let v = api.call_signed_in("browse", json!({ "browseId": "FEmusic_history", "params": "oggECgIIAQ%3D%3D" })).await?;
-    let sections = &v["contents"]["singleColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["content"]["sectionListRenderer"]["contents"];
-    let mut seen = std::collections::HashSet::new();
-    Ok(arr(sections)
-        .iter()
-        .flat_map(|s| arr(&s["musicShelfRenderer"]["contents"]))
-        .filter_map(|i| list_item(&i["musicResponsiveListItemRenderer"]))
-        .filter(|t| seen.insert(t.id.clone()))
-        .collect())
+    fn parse(v: &Value) -> Vec<Track> {
+        let sections = &v["contents"]["singleColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["content"]["sectionListRenderer"]["contents"];
+        let mut seen = std::collections::HashSet::new();
+        arr(sections)
+            .iter()
+            .flat_map(|s| arr(&s["musicShelfRenderer"]["contents"]))
+            .filter_map(|i| list_item(&i["musicResponsiveListItemRenderer"]))
+            .filter(|t| seen.insert(t.id.clone()))
+            .collect()
+    }
+    let v = api.call_signed_in("browse", json!({ "browseId": "FEmusic_history" })).await?;
+    let mut tracks = parse(&v);
+    if tracks.is_empty() {
+        let v2 = api.call_signed_in("browse", json!({ "browseId": "FEmusic_history", "params": "oggECgIIAQ%3D%3D" })).await?;
+        tracks = parse(&v2);
+    }
+    Ok(tracks)
 }
 
 /// Songs the account uploaded (Library > Uploads on music.youtube.com).

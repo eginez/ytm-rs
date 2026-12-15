@@ -115,15 +115,19 @@ pub fn init(data_dir: &std::path::Path) {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const LIGHTS_X: f32 = 20.0;
 const LIGHTS_W: f32 = 84.0;
+#[allow(dead_code)]
 const LIGHTS_SPAN: f32 = 60.0;
 
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 const SIDEBAR_BUTTON_SIZE: f32 = 34.0;
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 const SIDEBAR_BUTTON_INSET: f32 = 14.0;
 
 /// Center the traffic lights over the collapsed rail. The toggle shares the top row
 /// with the content, so it doesn't need space down the full height of the sidebar.
+#[allow(dead_code)]
 pub fn rail_min() -> f32 {
     if inset() { LIGHTS_X + LIGHTS_SPAN + LIGHTS_X } else { 0.0 }
 }
@@ -406,6 +410,7 @@ pub fn left_gap(ctx: &egui::Context, row: Rect, normal: f32) -> f32 {
     }
 }
 
+#[allow(dead_code)]
 #[cfg(target_os = "macos")]
 pub fn sidebar_button_rect(ctx: &egui::Context, open_right: f32, back: Rect, collapse: f32) -> Rect {
     let size = egui::lerp(SIDEBAR_BUTTON_SIZE..=back.height(), collapse);

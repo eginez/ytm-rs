@@ -22,6 +22,7 @@ pub fn named(resp: Response, name: &str) -> Response {
 
 /// `on_hover_text`, but beside the widget, not under it: on the collapsed rail, a tip under
 /// an item covers the next one.
+#[allow(dead_code)]
 pub fn side_tip(resp: Response, text: &str) -> Response {
     let mut tip = egui::containers::Tooltip::for_enabled(&resp);
     tip.popup = tip.popup.align(egui::RectAlign::RIGHT);

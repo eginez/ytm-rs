@@ -350,6 +350,7 @@ pub enum Action {
     SaveToLibrary(Target, bool),
     /// Subscribe to the open artist (true), or unsubscribe.
     Subscribe(bool),
+    #[allow(dead_code)]
     HomeChip(Option<String>),
     OpenNowPlaying(bool),
     /// Into the mini player (true) or back to the full window.
@@ -642,6 +643,12 @@ pub struct App {
     // page data
     home: Option<HomeState>,
     home_loading: bool,
+    /// Playlist or album currently selected on the split Home view (defaults to Liked Music).
+    home_playlist: String,
+    home_is_album: bool,
+    home_panel_open: bool,
+    home_playlists_open: bool,
+    home_albums_open: bool,
     /// The Home last asked for is a mood's, not the plain feed (kept for the next launch).
     home_mood: bool,
     explore: Option<Explore>,
@@ -1302,8 +1309,6 @@ impl App {
         let show_comments = get("comments").is_some_and(|v| v == "1");
         let home_videos = get("home_videos").is_some_and(|v| v == "1");
         crate::ytm::set_podcasts(show_podcasts);
-        // Load 1, which Home waits for (`home_load`).
-        backend.request_load(Req::Home(None, home_videos), 1);
         let start_choice = start_choice(&get("start_page").unwrap_or_default());
         let start = start_page(&start_choice, logged_in, show_podcasts);
         // Opening on the Library asks for it below, as visiting the page does.
@@ -1391,7 +1396,12 @@ impl App {
             forgets_pending: 0,
             suggest_due: None,
             home: None,
-            home_loading: true,
+            home_loading: false,
+            home_playlist: get("home_playlist").filter(|s| !s.is_empty()).unwrap_or_else(|| LIKED_MUSIC.to_owned()),
+            home_is_album: get("home_is_album").is_some_and(|v| v == "1"),
+            home_panel_open: get("home_panel_open").is_none_or(|v| v == "1"),
+            home_playlists_open: get("home_playlists_open").is_none_or(|v| v == "1"),
+            home_albums_open: get("home_albums_open").is_none_or(|v| v == "1"),
             explore: None,
             mood: None,
             search: None,
@@ -1721,9 +1731,9 @@ impl App {
         // the page transition.
         if start != Page::Home {
             app.page = start;
-            app.page_loaded();
-            app.page_changed = 0.0;
         }
+        app.page_loaded();
+        app.page_changed = 0.0;
         // Dev hooks: YTM_SMOKE="query" searches and plays the first song ("id:<videoId>[,<videoId>…]"
         // plays that video; with YTM_VIDEO, shown as a video); YTM_SEARCH
         // only searches; YTM_PAGE opens a page; YTM_NOWPLAYING opens the overlay.
@@ -1900,8 +1910,9 @@ impl App {
     /// the last few minutes and the search already shown.
     fn refresh(&mut self) {
         let liked_out = matches!(self.page, Page::Library(LibTab::Songs | LibTab::Saved)) && !self.logged_in;
+        let is_album = matches!(self.page, Page::Album(_)) || (self.page == Page::Home && self.home_is_album);
         if let Some(id) = self.page_list().filter(|_| !liked_out).map(str::to_owned)
-            && let Some(s) = self.lists.load(&id, matches!(self.page, Page::Album(_)), false)
+            && let Some(s) = self.lists.load(&id, is_album, false)
         {
             self.start_load(s);
         }
@@ -1949,10 +1960,14 @@ impl App {
             self.lists.move_to_front(&id);
         }
         let req = match &self.page.clone() {
-            Page::Home if !self.home_loading => {
-                self.home_loading = true;
-                self.home_mood = false;
-                Some(Req::Home(None, self.home_videos))
+            Page::Home => {
+                if self.logged_in {
+                    let id = self.home_playlist.clone();
+                    self.visit_list(&id, self.home_is_album);
+                    if self.library.is_none() { Some(Req::Library) } else { None }
+                } else {
+                    None
+                }
             }
             Page::Explore => Some(Req::Explore(self.preferred_artist_ids())),
             // Explore's own list: asked for only when opened without it (a restart, a link).
@@ -1989,7 +2004,7 @@ impl App {
         };
         // The spinner is only for a page with nothing to show yet.
         let cached = match &self.page {
-            Page::Home => self.home.is_some(),
+            Page::Home => self.opened(&self.home_playlist).is_some(),
             Page::Explore | Page::NewReleases => self.explore.is_some(),
             Page::Mood(p) => self.mood.as_ref().is_some_and(|m| &m.params == p),
             Page::Album(id) | Page::Playlist(id) => self.opened(id).is_some(),
@@ -2080,9 +2095,26 @@ impl App {
         }
     }
 
+    /// Switch the playlist or album shown in the split Home view (or refresh if already selected).
+    pub(super) fn select_home_playlist(&mut self, id: String, is_album: bool) {
+        if self.home_playlist == id && self.home_is_album == is_album {
+            self.refresh();
+            return;
+        }
+        self.home_playlist = id.clone();
+        self.home_is_album = is_album;
+        self.selection.clear();
+        self.load_failed = false;
+        self.offline = false;
+        self.page_load = self.next_load();
+        self.visit_list(&id, is_album);
+        self.loading = self.opened(&id).is_none();
+    }
+
     /// The album or playlist the page shows (the Library's liked songs are Liked Music).
     fn page_list(&self) -> Option<&str> {
         match &self.page {
+            Page::Home if self.logged_in => Some(&self.home_playlist),
             Page::Album(id) | Page::Playlist(id) => Some(id),
             Page::Library(LibTab::Songs) => Some(LIKED_MUSIC),
             Page::Library(LibTab::Saved) => Some(LIBRARY_SONGS),
@@ -2867,51 +2899,7 @@ impl eframe::App for App {
             shell::sidebar_resize_settle(self, &ctx);
         }
         if !self.fullscreen && !covered {
-            use crate::preset::SidebarStyle;
-            let side_alpha = app_style.sidebar_alpha.clamp(0.0, 1.0);
-            // Clear over the top of a page, filling in as it scrolls.
-            let side_alpha = if app_style.nav_item.scroll_fill { side_alpha * (self.page_scrolled / 40.0).clamp(0.0, 1.0) } else { side_alpha };
-            // The logo's row is 32 points tall.
-            // On macOS the window controls and sidebar toggle occupy the row above it.
-            let below = if cfg!(target_os = "macos") { titlebar::HEIGHT as i8 } else { 0 };
-            let side_margin = egui::Margin { left: 14, right: 14, top: titlebar::top_margin(16, 32.0) + below, bottom: 16 };
-            let border = egui::Stroke::new(if app_style.sidebar_border > 0.0 { 1.0 } else { 0.0 }, theme::glass(app_style.sidebar_border));
-            let side_frame = match app_style.sidebar {
-                SidebarStyle::Glass => egui::Frame::new().fill(theme::panel(side_alpha)).inner_margin(side_margin),
-                SidebarStyle::Transparent => egui::Frame::new().inner_margin(side_margin),
-                SidebarStyle::Solid => egui::Frame::new().fill(look.solid()).stroke(border).inner_margin(side_margin),
-                SidebarStyle::Floating => egui::Frame::new()
-                    .fill(theme::panel(side_alpha.max(0.3)))
-                    .stroke(egui::Stroke::new(1.0, theme::glass_panel(0.08)))
-                    .corner_radius(egui::CornerRadius::same(theme::panel_radius().max(12)))
-                    .outer_margin(egui::Margin { left: 10, right: 4, top: 10 + below, bottom: 10 })
-                    .inner_margin(egui::Margin::symmetric(12, 14)),
-            };
-            // As wide as it's drawn: the rail's width once collapsed.
-            let full_side = shell::sidebar_w(self, &ctx);
-            let collapse = shell::sidebar_collapse(self, &ctx);
-            let side_w = full_side - (full_side - shell::rail_w(self)) * collapse;
-            let side = egui::Panel::left("nav").resizable(false)
-                .exact_size(side_w)
-                .frame(side_frame)
-                .show_separator_line(false)
-                .show(ui, |ui| {
-                    if let (Some([a, px]), Some(bg)) = (app_style.nav_item.cover_tint.filter(|_| !light && !self.flat_bg), self.bg.as_ref()) {
-                        // The cover's blur showing through the top of the sidebar, fading out.
-                        let r = ui.max_rect().expand2(egui::vec2(14.0, 0.0));
-                        let band = egui::Rect::from_min_size(egui::pos2(r.left(), screen.top()), egui::vec2(r.width(), px));
-                        let b = &look.background;
-                        bg.paint(&ui.painter().with_clip_rect(band), screen, crate::shader::Params { time: 0.0, blend: 1.0, intensity: 0.0, saturation: b.saturation, dim: a, scale: b.scale, contrast: 1.0, dither: b.dither, rotate: 0.0, alpha: 1.0 });
-                        shell::vgradient(ui.painter(), band, Color32::TRANSPARENT, shell::base_color(self));
-                    }
-                    shell::sidebar(self, ui)
-                });
-            // Once it's all the way open, and Now Playing isn't over it: its edge drags.
-            if collapse < 0.01 && !shell::is_rail(self) && (np == 0.0 || shell::sidebar_resizing(&ctx)) {
-                shell::sidebar_resize_handle(self, &ctx, side.response.rect - side_frame.outer_margin);
-            } else {
-                shell::sidebar_resize_settle(self, &ctx);
-            }
+            let side_w = 0.0;
             let q = theme::anim_bool(&ctx, "queue-drawer", self.queue_open && !self.np_open, 0.25).min(1.0);
             if q > 0.01 && screen.width() < 1000.0 {
                 // No room to give it without crushing the page: it floats over that instead,
@@ -2977,12 +2965,6 @@ impl eframe::App for App {
                     row.set_clip_rect(egui::Rect::from_min_max(screen.min, panel.max));
                     shell::top_bar(self, &mut row)
                 });
-            #[cfg(target_os = "macos")]
-            {
-                let open_right = side.response.rect.left() + full_side - f32::from(side_frame.outer_margin.right);
-                let r = titlebar::sidebar_button_rect(&ctx, open_right, _content.inner, collapse);
-                shell::macos_sidebar_button(self, ui, r);
-            }
         }
         if let Some(r) = floating_slot {
             let mut builder = egui::UiBuilder::new().max_rect(r);
@@ -3259,6 +3241,11 @@ impl App {
         storage.set_string("media_controls", b(self.media_controls));
         let start = START_PAGES.iter().find(|(.., p)| *p == self.start_page).map_or("home", |(k, ..)| k);
         storage.set_string("start_page", start.to_owned());
+        storage.set_string("home_playlist", self.home_playlist.clone());
+        storage.set_string("home_is_album", if self.home_is_album { "1" } else { "0" }.to_owned());
+        storage.set_string("home_panel_open", if self.home_panel_open { "1" } else { "0" }.to_owned());
+        storage.set_string("home_playlists_open", if self.home_playlists_open { "1" } else { "0" }.to_owned());
+        storage.set_string("home_albums_open", if self.home_albums_open { "1" } else { "0" }.to_owned());
         storage.set_string("sidebar_collapsed", b(self.sidebar_collapsed));
         storage.set_string("youtube_links", b(self.youtube_links));
         storage.set_string("hidden_home_sections", serde_json::to_string(&self.hidden_home).unwrap_or_default());

@@ -137,6 +137,7 @@ impl Session {
         self.conn.as_ref().filter(|_| self.welcomed).map(|c| c.code.as_str())
     }
 
+    #[allow(dead_code)]
     pub fn member_count(&self) -> usize {
         self.members.len()
     }

@@ -37,7 +37,9 @@ pub enum Req {
     /// kept in (Show music videos on Home, as it is when asked).
     Home(Option<String>, bool),
     /// Home's next page, with the same switch.
+    #[allow(dead_code)]
     HomeMore(String, bool),
+    #[allow(dead_code)]
     MoreQuickPicks(String),
     Explore(Vec<String>),
     /// A Moods & genres category, by its browse params.

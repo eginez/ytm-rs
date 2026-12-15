@@ -318,6 +318,7 @@ impl Transfer {
 
     /// The first link of this account's that needs the user: songs to review, or a
     /// problem only they can put right.
+    #[allow(dead_code)]
     pub fn needs_you(&self, api: &Api) -> Option<Row> {
         let scope = Self::scope(api)?;
         self.rows.lock().unwrap().iter().find(|r| r.account == scope && (r.to_review > 0 || r.problem.is_some())).cloned()

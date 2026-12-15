@@ -208,6 +208,7 @@ pub fn carry(ui: &Ui, drag: &mut Option<RowDrag>, list: Id) {
 }
 
 /// What a place that takes dragged songs sees of the drag.
+#[allow(dead_code)]
 pub enum Over {
     /// A song is held over it.
     Held,
@@ -218,6 +219,7 @@ pub enum Over {
 /// For a place that takes dragged songs, such as a playlist in the sidebar: whether a song
 /// is held over `rect`, or was let go there. Call it before building the list the drag came
 /// from, which would otherwise end the drag first.
+#[allow(dead_code)]
 pub fn target(ui: &Ui, drag: &mut Option<RowDrag>, rect: Rect) -> Option<Over> {
     if !live(ui, drag) {
         return None;
@@ -234,6 +236,7 @@ pub fn target(ui: &Ui, drag: &mut Option<RowDrag>, rect: Rect) -> Option<Over> {
 
 /// Inside a scroll area of drop targets: scrolls it while a song is held near its top or
 /// bottom edge, to reach the targets out of view.
+#[allow(dead_code)]
 pub fn scroll_targets(ui: &Ui, drag: &Option<RowDrag>) {
     if !live(ui, drag) {
         return;
