@@ -18,6 +18,20 @@ impl App {
         Some(Action::LikeHeard { like, video_id: self.playing_id()?.to_owned(), generation: self.generation })
     }
 
+    /// The Add to playlist dialog: every playlist to tick, and for one song, which already
+    /// have it. `has`: one known to, as the quick add just put it there or was told so;
+    /// it's ticked at once, and YouTube Music's answer may not list it yet.
+    pub(super) fn pick_playlist(&mut self, tracks: Vec<Track>, has: Option<String>) {
+        let ticks = match &tracks[..] {
+            [t] => {
+                self.backend.request(Req::PlaylistsWith(t.id.clone()));
+                super::dialogs::Ticks::asking(has)
+            }
+            _ => super::dialogs::Ticks::new(super::dialogs::Membership::AddOnly),
+        };
+        self.dialog = Some(Dialog::PickPlaylist { tracks, query: String::new(), ticks });
+    }
+
     fn request_unlike(&mut self, unlike: Unlike) {
         if !self.logged_in {
             self.toast(crate::tr!("status-sign-in-like"));
@@ -257,6 +271,9 @@ impl App {
             // the switch's choice for this one.
             Action::ToggleVideo => {
                 self.show_video = !self.show_video;
+                // Set here, it speaks for the queue too: the side picked for it goes first,
+                // or what starts again below would go by that.
+                self.video_pref = None;
                 // Its song is playing: a video only stays in time with its own audio. A
                 // song's music video goes with Video off; Video on leaves a song be.
                 if self.show_video == self.current().is_some_and(Track::has_video) {
@@ -268,14 +285,22 @@ impl App {
                 self.video_choice = None;
             }
             // The Song/Video switch, on a song's music video or a music video itself. The
-            // choice is for this play only: the setting stays as it was.
+            // side picked carries on for the queue; the "Show music videos" setting stays
+            // as it was.
             Action::SongVideo(video) => {
+                self.video_pref = Some(video);
+                let before = self.generation;
                 if video == self.current().is_some_and(Track::has_video) {
                     self.play_listed_upload();
                 } else if video {
                     self.play_music_video();
                 } else {
                     self.play_song_version();
+                }
+                // What plays goes on as it was: the next song may still change sides. (One
+                // that started again fetches it once it plays.)
+                if self.generation == before {
+                    self.prefetch_next();
                 }
             }
             Action::Seek(secs) => {
@@ -343,13 +368,12 @@ impl App {
                 self.backend.request(Req::RemoveRating { video_id, was_disliked: true });
             }
             Action::RemoveLike(track) => self.request_unlike(Unlike::Rating(track)),
-            Action::Hide(id, hide) => {
-                // A hidden song staged to follow gapless is dropped (`sync_staged`).
-                let hidden = std::sync::Arc::make_mut(&mut self.hidden_tracks);
+            // A hidden song staged to follow gapless is dropped (`sync_staged`).
+            Action::Hide(t, hide) => self.change_hidden(|h| h.set_song(&t, hide)),
+            Action::HideArtist { ids, name, hide } => {
+                self.change_hidden(|h| h.set_artist(&ids, &name, hide));
                 if hide {
-                    hidden.insert(id);
-                } else {
-                    hidden.remove(&id);
+                    self.toast(crate::tr!("status-artist-hidden", name = name.as_str()));
                 }
             }
             Action::Share(target) => {
@@ -398,15 +422,11 @@ impl App {
             Action::KeepDownloaded(id, on) => self.keep_downloaded(&id, on),
             Action::AddToPlaylist(tracks) => {
                 if !self.logged_in { return self.toast(crate::tr!("status-sign-in-edit")); }
-                // One song: YouTube Music says which playlists have it, to tick them.
-                let ticks = match &tracks[..] {
-                    [t] => {
-                        self.backend.request(Req::PlaylistsWith(t.id.clone()));
-                        super::dialogs::Ticks::new(super::dialogs::Membership::Asking)
-                    }
-                    _ => super::dialogs::Ticks::new(super::dialogs::Membership::AddOnly),
-                };
-                self.dialog = Some(Dialog::PickPlaylist { tracks, query: String::new(), ticks });
+                self.pick_playlist(tracks, None);
+            }
+            Action::QuickAddToPlaylist(track) => {
+                if !self.logged_in { return self.toast(crate::tr!("status-sign-in-edit")); }
+                self.quick_add(track);
             }
             Action::RemoveFromPlaylist(mut rows) => {
                 let Some(c) = self.current_collection().filter(|c| c.owned && !c.is_album) else { return };
@@ -541,7 +561,7 @@ impl App {
             }
             Action::OpenNowPlaying(open) => {
                 if self.current().is_some() {
-                    self.np_open = open;
+                    self.set_np_open(open);
                 }
             }
             Action::Mini(on) => {
@@ -624,6 +644,7 @@ impl App {
         match (&link, known) {
             (Link::Page(target), _) => return self.apply(Action::Open(target.clone())),
             (Link::Jam(code), _) => return jam::open_link(self, code.clone()),
+            (Link::Theme(id), _) => return self.ask_theme_link(id.clone()),
             (Link::Song { .. }, Some(t)) if queue => return self.apply(Action::Enqueue(t)),
             (Link::Song { list: None, .. }, Some(t)) => return self.play_from_link(&link, |app| app.play_linked(t)),
             (Link::Song { .. }, _) if queue => return self.backend.request(Req::Link { link, to: LinkUse::Queue }),
@@ -632,6 +653,12 @@ impl App {
                 if list.is_some() {
                     self.toast(crate::tr!("status-starting-playback"));
                 }
+                self.drop_pending_play();
+            }
+            (Link::SpotifyPlaylist(id), _) => return transfer::open_playlist(self, id),
+            // Reading the other service and searching takes a few seconds.
+            (Link::Elsewhere(item), _) => {
+                self.toast(if item.album() { crate::tr!("link-finding-album") } else { crate::tr!("link-finding-song") });
                 self.drop_pending_play();
             }
             (Link::Resolve(_) | Link::SongArtist { .. }, _) => {}
@@ -675,6 +702,12 @@ impl App {
     pub(super) fn link_start(&mut self, id: &str, length: Option<u32>) -> Option<Duration> {
         let (_, at) = self.link_start.take_if(|(linked, _)| linked == id)?;
         length.is_some_and(|d| at < Duration::from_secs(d.into())).then_some(at)
+    }
+
+    /// Hide or unhide songs and artists, in the lists' filter too.
+    pub(super) fn change_hidden(&mut self, change: impl FnOnce(&mut super::hidden::Hidden)) {
+        change(std::sync::Arc::make_mut(&mut self.hiding));
+        self.find.hiding = std::sync::Arc::clone(&self.hiding);
     }
 
     /// An album's or playlist's songs after the current one (`next`), in their order, or at
@@ -727,6 +760,14 @@ impl App {
         }
         palette::shortcut(self, ctx);
         let typing = ctx.egui_wants_keyboard_input();
+        // A link pasted outside a text box opens, as one pasted in the search box does with Enter.
+        if !typing
+            && !modal_open
+            && !backup_prompt_open
+            && let Some(link) = ctx.input(|i| crate::link::pasted(&i.events))
+        {
+            self.actions.push(Action::OpenLink(link, false));
+        }
         // In a text box, Ctrl+arrows move the cursor by words (and lines) instead; on a
         // focused button or slider they still skip and change the volume.
         let editing = ctx.text_edit_focused();
@@ -769,8 +810,9 @@ impl App {
         let (space, back, fwd, next, prev, lyr, queue, like, full, esc, vol_up, vol_down, mini, refresh, quit, undo) = i;
         // ← and → seek, unless something on screen has them: a focused widget moves the
         // focus with them (or its cursor, in a text box), and a menu, a dialog or the
-        // palette is in front of the player.
-        let covered = self.palette.is_open() || modal_open;
+        // palette is in front of the player. The backup-stream prompt counts from the frame
+        // it opens, before egui has its modal layer.
+        let covered = player_covered(self.palette.is_open(), modal_open, backup_prompt_open);
         if !typing && !covered {
             let seeks: Vec<(bool, bool)> = ctx.input(|i| {
                 i.events
@@ -786,6 +828,10 @@ impl App {
             for (back, repeat) in seeks {
                 self.seek_by_key(ctx, back, repeat);
             }
+        }
+        let bare = ctx.input(|i| bare_keys(&i.events, typing, covered));
+        if let Some(tenth) = bare.tenth {
+            self.seek_to_tenth(ctx, tenth);
         }
         if undo && self.undo.is_some() {
             self.actions.push(Action::Undo);
@@ -820,6 +866,9 @@ impl App {
         }
         if lyr {
             self.toggle_lyrics();
+        }
+        if bare.now_playing && !self.mini.busy() {
+            self.toggle_now_playing();
         }
         if queue {
             self.toggle_queue();
@@ -902,6 +951,21 @@ impl App {
         }
     }
 
+    /// Open or close now playing, carrying the queue drawer's open state into Up next (#1075).
+    pub(super) fn set_np_open(&mut self, open: bool) {
+        if open && !self.np_open {
+            self.np_tab = np_tab_on_open(self.np_tab, self.queue_open);
+        }
+        self.np_open = open;
+    }
+
+    /// Now playing open or shut (N), on the panel it was on. Full screen goes with it.
+    pub(super) fn toggle_now_playing(&mut self) {
+        let (open, tab) = now_playing_toggled(self.np_open, self.np_tab, self.current().is_some());
+        self.np_tab = if open && !self.np_open { np_tab_on_open(tab, self.queue_open) } else { tab };
+        self.np_open = open;
+    }
+
     /// Full screen in now playing, or out of it (F).
     pub(super) fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         // With a video on show, full screen is the video's, as F is on YouTube.
@@ -920,11 +984,7 @@ impl App {
     }
 
     pub(super) fn toggle_queue(&mut self) {
-        if self.np_open {
-            self.np_tab = if self.queue_shown() { NpTab::Art } else { NpTab::UpNext };
-        } else {
-            self.queue_open = !self.queue_open;
-        }
+        (self.np_tab, self.queue_open) = queue_toggled(self.np_open, self.np_tab, self.queue_open);
     }
 
     pub(super) fn nudge_volume(&self, up: bool) {
@@ -994,9 +1054,13 @@ fn next_pin(current: &crate::destination::Destination, a: Option<super::Pin>, b:
 }
 
 /// Whether a link to it opens for others: an uploaded album's or artist's page opens
-/// only for the account that uploaded it.
+/// only for the account that uploaded it, and an artist's songs in a library only for its.
 pub(super) fn shareable(target: &Target) -> bool {
-    !matches!(target, Target::Album(id) | Target::Artist(id) if crate::ytm::uploaded(id))
+    match target {
+        Target::Album(id) | Target::Artist(id) => !crate::ytm::uploaded(id),
+        Target::Playlist(id) => !crate::ytm::library_artist(id),
+        Target::Song(_) => true,
+    }
 }
 
 fn share_url(target: &Target, plain: bool) -> String {
@@ -1074,6 +1138,239 @@ fn unlike_versions(tracks: &[Track], disliked: impl Fn(&str) -> bool) -> UnlikeV
         }
     }
     versions
+}
+
+/// N, and 0 to 9, pressed on their own: now playing open or shut, and a jump to that
+/// tenth of the song.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct BareKeys {
+    pub now_playing: bool,
+    pub tenth: Option<u8>,
+}
+
+/// Whether something is in front of the player: the palette, a menu or dialog, or the
+/// backup-stream prompt (counted from its first frame, before egui has its modal layer).
+pub(super) fn player_covered(palette_open: bool, modal_open: bool, backup_prompt_open: bool) -> bool {
+    palette_open || modal_open || backup_prompt_open
+}
+
+/// The bare N and digit presses in `events`: none with Ctrl, Alt, Shift or Cmd (Shift+N is
+/// the next song, Ctrl+0 the zoom), none repeating from a key held down. None while
+/// `typing` (a text box, or any widget with the keyboard focus, as for Space, L and Q) or
+/// while something `covered` the player (a menu, a dialog or the palette, as for ← and →).
+/// The top row and the number pad both come as `Num0` to `Num9`.
+pub(super) fn bare_keys(events: &[egui::Event], typing: bool, covered: bool) -> BareKeys {
+    use egui::Key;
+    let mut keys = BareKeys::default();
+    if typing || covered {
+        return keys;
+    }
+    for e in events {
+        let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = e else { continue };
+        if !modifiers.is_none() {
+            continue;
+        }
+        let tenth = match key {
+            Key::N => {
+                keys.now_playing = true;
+                continue;
+            }
+            Key::Num0 => 0,
+            Key::Num1 => 1,
+            Key::Num2 => 2,
+            Key::Num3 => 3,
+            Key::Num4 => 4,
+            Key::Num5 => 5,
+            Key::Num6 => 6,
+            Key::Num7 => 7,
+            Key::Num8 => 8,
+            Key::Num9 => 9,
+            _ => continue,
+        };
+        // The last one pressed this frame.
+        keys.tenth = Some(tenth);
+    }
+    keys
+}
+
+/// Where a jump to `tenth` (0 to 9) of a `total` seconds long song lands: none for a song
+/// whose length isn't known.
+pub(super) fn tenth_of(tenth: u8, total: f32) -> Option<f32> {
+    (tenth <= 9 && total.is_finite() && total > 0.0).then(|| total * f32::from(tenth) / 10.0)
+}
+
+/// Now playing after N: shut if open, open if a song is on, on the same panel either way.
+fn now_playing_toggled(open: bool, tab: NpTab, song: bool) -> (bool, NpTab) {
+    (!open && song, tab)
+}
+
+/// The panel now playing opens on: `UpNext` when the queue drawer is open, `Art` when the
+/// queue was closed while now playing was shut, and otherwise whatever panel was left open.
+fn np_tab_on_open(tab: NpTab, queue_open: bool) -> NpTab {
+    if queue_open {
+        NpTab::UpNext
+    } else if tab == NpTab::UpNext {
+        NpTab::Art
+    } else {
+        tab
+    }
+}
+
+/// Queue state after Q, the bar's queue button, or now playing's Up next chip: keeps
+/// `queue_open` and now playing's `UpNext` tab in sync (#1075).
+fn queue_toggled(np_open: bool, tab: NpTab, queue_open: bool) -> (NpTab, bool) {
+    if np_open {
+        let open = tab != NpTab::UpNext;
+        (if open { NpTab::UpNext } else { NpTab::Art }, open)
+    } else {
+        (tab, !queue_open)
+    }
+}
+
+#[cfg(test)]
+mod bare_key_tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers};
+
+    fn press(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn bare(key: Key) -> Event {
+        press(key, Modifiers::NONE)
+    }
+
+    #[test]
+    fn n_on_its_own_toggles_now_playing() {
+        assert_eq!(bare_keys(&[bare(Key::N)], false, false), BareKeys { now_playing: true, tenth: None });
+        // Released, or held down: nothing more.
+        let release = Event::Key { key: Key::N, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE };
+        let held = Event::Key { key: Key::N, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE };
+        assert_eq!(bare_keys(&[release, held], false, false), BareKeys::default());
+    }
+
+    #[test]
+    fn shift_n_stays_the_next_song() {
+        for m in [Modifiers::SHIFT, Modifiers::CTRL, Modifiers::ALT, Modifiers::COMMAND, Modifiers::MAC_CMD] {
+            assert_eq!(bare_keys(&[press(Key::N, m)], false, false), BareKeys::default(), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn now_playing_keeps_its_panel() {
+        for tab in [NpTab::Lyrics, NpTab::UpNext, NpTab::Related, NpTab::Comments, NpTab::Art] {
+            let (open, kept) = now_playing_toggled(false, tab, true);
+            assert!(open);
+            assert!(kept == tab);
+            let (open, kept) = now_playing_toggled(true, tab, true);
+            assert!(!open);
+            assert!(kept == tab);
+        }
+        // Nothing to show: it doesn't open, and shuts if it was left open.
+        assert!(!now_playing_toggled(false, NpTab::Art, false).0);
+        assert!(!now_playing_toggled(true, NpTab::Art, false).0);
+    }
+
+    #[test]
+    fn queue_open_state_is_shared_between_drawer_and_now_playing() {
+        // Opening now playing with the queue drawer open selects Up next regardless of prior tab.
+        for tab in [NpTab::Lyrics, NpTab::UpNext, NpTab::Related, NpTab::Comments, NpTab::Art] {
+            assert!(np_tab_on_open(tab, true) == NpTab::UpNext);
+        }
+        // Opening now playing with the queue drawer closed leaves Up next, but keeps other panels.
+        assert!(np_tab_on_open(NpTab::UpNext, false) == NpTab::Art);
+        for tab in [NpTab::Lyrics, NpTab::Related, NpTab::Comments, NpTab::Art] {
+            assert!(np_tab_on_open(tab, false) == tab);
+        }
+        // Toggling the queue inside now playing updates `queue_open` too.
+        assert!(queue_toggled(true, NpTab::Lyrics, false) == (NpTab::UpNext, true));
+        assert!(queue_toggled(true, NpTab::UpNext, true) == (NpTab::Art, false));
+        // Toggling the queue outside now playing flips `queue_open` without altering `np_tab`.
+        assert!(queue_toggled(false, NpTab::Lyrics, false) == (NpTab::Lyrics, true));
+        assert!(queue_toggled(false, NpTab::UpNext, true) == (NpTab::UpNext, false));
+    }
+
+    #[test]
+    fn digits_jump_to_their_tenth() {
+        let keys = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        for (n, key) in keys.into_iter().enumerate() {
+            let tenth = bare_keys(&[bare(key)], false, false).tenth;
+            assert_eq!(tenth, Some(n as u8));
+            assert_eq!(tenth_of(n as u8, 200.0), Some(20.0 * n as f32));
+        }
+        assert_eq!(tenth_of(0, 200.0), Some(0.0));
+        assert_eq!(tenth_of(5, 245.0), Some(122.5));
+        assert_eq!(tenth_of(9, 245.0), Some(220.5));
+        // The last pressed this frame wins.
+        assert_eq!(bare_keys(&[bare(Key::Num3), bare(Key::Num7)], false, false).tenth, Some(7));
+    }
+
+    #[test]
+    fn digits_with_a_modifier_do_nothing() {
+        // Ctrl+0 is the zoom's; Shift+1 is "!" on many layouts.
+        for m in [Modifiers::SHIFT, Modifiers::CTRL, Modifiers::ALT, Modifiers::COMMAND] {
+            assert_eq!(bare_keys(&[press(Key::Num0, m), press(Key::Num5, m)], false, false), BareKeys::default(), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn no_jump_without_a_length() {
+        assert_eq!(tenth_of(5, 0.0), None);
+        assert_eq!(tenth_of(5, -1.0), None);
+        assert_eq!(tenth_of(5, f32::NAN), None);
+        assert_eq!(tenth_of(5, f32::INFINITY), None);
+        assert_eq!(tenth_of(10, 200.0), None);
+    }
+
+    #[test]
+    fn nothing_while_typing_or_covered() {
+        let events = [bare(Key::N), bare(Key::Num5)];
+        assert_eq!(bare_keys(&events, true, false), BareKeys::default());
+        assert_eq!(bare_keys(&events, false, true), BareKeys::default());
+        assert_eq!(bare_keys(&events, true, true), BareKeys::default());
+    }
+
+    /// The backup-stream prompt covers the player on its own, before egui has a modal layer.
+    #[test]
+    fn backup_prompt_covers_the_player() {
+        let events = [bare(Key::N), bare(Key::Num0), bare(Key::Num9)];
+        assert!(!player_covered(false, false, false));
+        assert_ne!(bare_keys(&events, false, player_covered(false, false, false)), BareKeys::default());
+        assert!(player_covered(false, false, true));
+        assert_eq!(bare_keys(&events, false, player_covered(false, false, true)), BareKeys::default());
+        assert!(player_covered(true, false, false));
+        assert!(player_covered(false, true, false));
+    }
+
+    /// The guards as `shortcuts` takes them from egui: a focused text box is typing, and
+    /// an open modal covers the player.
+    #[test]
+    fn egui_reports_the_guards() {
+        let ctx = egui::Context::default();
+        let typing = |ctx: &egui::Context| ctx.egui_wants_keyboard_input();
+        let covered = |ctx: &egui::Context| egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer()).is_some();
+        let mut text = String::new();
+        let mut frame = |modal: bool| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let r = ui.text_edit_singleline(&mut text);
+                if !modal {
+                    r.request_focus();
+                } else {
+                    r.surrender_focus();
+                    egui::Modal::new(egui::Id::unique("test-modal")).show(ui.ctx(), |ui| ui.label("modal"));
+                }
+            });
+            out.textures_delta.clear();
+        };
+        frame(false);
+        frame(false);
+        assert!(typing(&ctx), "a focused text box");
+        assert_eq!(bare_keys(&[bare(Key::N), bare(Key::Num1)], typing(&ctx), covered(&ctx)), BareKeys::default());
+        frame(true);
+        frame(true);
+        assert!(covered(&ctx), "an open modal");
+        assert_eq!(bare_keys(&[bare(Key::N), bare(Key::Num1)], typing(&ctx), covered(&ctx)), BareKeys::default());
+    }
 }
 
 #[cfg(test)]
@@ -1194,7 +1491,9 @@ mod share_tests {
     fn uploaded_albums_and_artists_have_no_link_to_share() {
         assert!(!shareable(&Target::Artist("FEmusic_library_privately_owned_artist_detaila_po_CICr2crg7OWpchIIY29sZHBsYXk".into())));
         assert!(!shareable(&Target::Album("FEmusic_library_privately_owned_release_detailb_po_CICr2crg7OWpchIOZ2hvc3Qgc3Rvcmllcw".into())));
+        assert!(!shareable(&Target::Playlist("MPLAUC123".into())));
         assert!(shareable(&Target::Artist("UC123".into())));
+        assert!(shareable(&Target::Playlist("PL123".into())));
         assert!(shareable(&Target::Album("MPRE123".into())));
     }
 }
